@@ -108,8 +108,10 @@ makes an implementation-specific interpretation detectable in conformance/analys
 ## Local confidentiality and integrity
 
 Study data lives under Android `noBackupFilesDir`. A non-exportable Android Keystore AES key encrypts
-runtime snapshot, pending input, and each commit frame with AES-GCM and fresh IV. Sequence/current
-commit digest are authenticated as associated data. Android backup rules exclude study material.
+the runtime snapshot and pending input, and wraps the random AES-256-GCM data key of each compressed
+commit segment. The unwrapped data key is available to the app process while that segment is in use.
+Older segments use the Keystore key directly. Each commit uses a fresh IV and authenticates its
+sequence and current commit digest as associated data. Android backup rules exclude study material.
 
 This protects against ordinary filesystem extraction without the device key. It does not protect
 plaintext while the app process legitimately handles it, an unlocked compromised OS, screenshots
@@ -153,8 +155,9 @@ Cancellation, output failure, or final-close failure produces no successful rece
 app attempts to remove incomplete destination files and explicitly reports unsuccessful removal;
 partial ciphertext must never be treated as a completed research bundle.
 
-Old layout files are explicitly detected and rejected. The app uses a participant-confirmed generic
-reset flow; it neither migrates nor silently deletes/uploads them.
+Pre-layout-3 metadata, transaction and events paths are explicitly detected and rejected. The app
+uses a participant-confirmed generic reset flow for those layouts. Already-collected layout-3
+commit data remains readable in place.
 
 ## Lifecycle and crash safety
 

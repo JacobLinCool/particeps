@@ -5,6 +5,9 @@ materializer. It accepts only the current durable event-driven wire format. Old 
 bundles, old collector configuration shapes, alternate field names, incomplete commit chains,
 and unknown event contracts are rejected.
 
+Use it for both compressed `PTCEXP02` exports and existing `PTCEXP01` exports. Both containers
+carry the same authenticated commit document and produce the same Parquet schema.
+
 The normative inputs are:
 
 - `../protocol/v1/README.md` for the signed configuration and encrypted bundle protocol.
@@ -76,12 +79,15 @@ Decrypted bytes are staged only in owner-private workspace files and are removed
 success or failure. The analyzer never contacts participants or changes a study.
 
 Bundle JSON is authenticated and validated incrementally, with one bounded commit in memory.
+The verifier checks each bundle's commit chain during the JSON pass and reuses the canonical
+commit and event bytes emitted by that same pass. It verifies the private commit spool against
+the bytes it wrote before returning the bundle.
 Verified commits, duplicate resolution, observation history and replayed events use private SQLite
 spools; materialization does not retain the cohort's commit or event payloads in RAM. Memory still
 depends on the largest commit, the signed configuration, Parquet write batches, and the number of
 bundles, participants, condition epochs, source-coverage intervals and intervention actions.
-The 8 GiB manual-file limit is an input bound, not a promise that any workstation can process
-that much data. Allow disk space for the
+Manual exports have an 8 GiB ciphertext limit and a 32 GiB decoded limit. Compressed receiver
+uploads have a 64 MiB decoded limit. Allow disk space for the
 ciphertext cache, plaintext staging, commit/replay spools and the dataset to coexist, and measure
 the full study's expected volume on the research workstation before participant distribution.
 

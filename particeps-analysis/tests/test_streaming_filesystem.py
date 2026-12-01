@@ -9,7 +9,11 @@ from pathlib import Path
 
 from particeps_analysis.errors import ValidationError
 from particeps_analysis.filesystem import private_directory, rename_noreplace
-from particeps_analysis.streaming_json import CanonicalJsonEvents, _BoundedJsonReader
+from particeps_analysis.streaming_json import (
+    BoundedObjectBuilder,
+    CanonicalJsonEvents,
+    _BoundedJsonReader,
+)
 
 
 class StreamingAndFilesystemTest(unittest.TestCase):
@@ -27,7 +31,30 @@ class StreamingAndFilesystemTest(unittest.TestCase):
             path = Path(temporary) / "document.json"
             path.write_bytes(canonical)
             events = list(CanonicalJsonEvents(path, hashlib.sha256(canonical).hexdigest(), len(canonical)))
-            self.assertEqual([-9223372036854775808, 0, 9223372036854775807], [v for _, e, v in events if e == "number"])
+            self.assertEqual(
+                [-9223372036854775808, 0, 9223372036854775807],
+                [token.value for token in events if token.kind == "number"],
+            )
+
+    def test_subtree_size_uses_canonical_bytes_excluding_surrounding_delimiters(self) -> None:
+        subtree = '{"é":["\\n",1]}'.encode()
+        canonical = b'[null,' + subtree + b',true]'
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "document.json"
+            path.write_bytes(canonical)
+            events = list(CanonicalJsonEvents(path, hashlib.sha256(canonical).hexdigest(), len(canonical)))
+            self.assertEqual((len(canonical) - 1, len(canonical)), (events[-1].start, events[-1].end))
+            invalid_digest = hashlib.sha256(canonical[:-1]).hexdigest()
+            with self.assertRaisesRegex(ValidationError, "changed while it was being parsed"):
+                list(CanonicalJsonEvents(path, invalid_digest, len(canonical)))
+        exact = BoundedObjectBuilder(len(subtree))
+        for token in events[2:-2]:
+            exact.feed(token)
+        self.assertEqual({"é": ["\n", 1]}, exact.value)
+        below = BoundedObjectBuilder(len(subtree) - 1)
+        with self.assertRaisesRegex(ValidationError, "subtree exceeds"):
+            for token in events[2:-2]:
+                below.feed(token)
 
     def test_streaming_jcs_accepts_exact_bytes_and_rejects_other_encodings(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -39,7 +66,8 @@ class StreamingAndFilesystemTest(unittest.TestCase):
                     path, hashlib.sha256(canonical).hexdigest(), len(canonical)
                 )
             )
-            self.assertEqual(("", "start_map", None), events[0])
+            self.assertEqual("start_map", events[0].kind)
+            self.assertEqual((0, 1), (events[0].start, events[0].end))
 
             noncanonical = b'{"z":1, "a":[true,"value"]}'
             path.write_bytes(noncanonical)

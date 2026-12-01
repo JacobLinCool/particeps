@@ -227,6 +227,17 @@ class EngineCommitParser:
         self.registry = registry
 
     def parse(self, value: Any) -> EngineCommit:
+        return self._parse(value, None, None)
+
+    def parse_canonical(
+        self, value: Any, payload: bytes, event_ranges: list[tuple[int, int]],
+    ) -> EngineCommit:
+        """Use bytes captured by the canonical stream while it parsed this value."""
+        return self._parse(value, payload, event_ranges)
+
+    def _parse(
+        self, value: Any, payload: bytes | None, event_ranges: list[tuple[int, int]] | None,
+    ) -> EngineCommit:
         root = exact_object(value, {
             "commit_sequence", "previous_commit_sha256", "input_kind",
             "consumed_pending_input_sha256", "source_observations", "events",
@@ -238,7 +249,16 @@ class EngineCommitParser:
         input_kind = _enum(root["input_kind"], _INPUT_KINDS, "engine input kind")
         pending = _nullable_digest(root["consumed_pending_input_sha256"], "pending-input digest")
         observations = tuple(self._observation(item) for item in _array(root["source_observations"], "source observations"))
-        events = tuple(self._event(item) for item in _array(root["events"], "events"))
+        event_values = _array(root["events"], "events")
+        if payload is None:
+            events = tuple(self._event(item) for item in event_values)
+        else:
+            if event_ranges is None or len(event_ranges) != len(event_values):
+                raise ValidationError("canonical commit event ranges do not match its events")
+            events = tuple(
+                self._event(item, payload[start:end])
+                for item, (start, end) in zip(event_values, event_ranges, strict=True)
+            )
         mutations = tuple(self._mutation(item) for item in _array(root["mutations"], "mutations"))
         committed_at = _time(root["committed_at"])
         projection = self._projection(root["successor_projection"])
@@ -247,14 +267,14 @@ class EngineCommitParser:
         commit = EngineCommit(
             sequence, previous, input_kind, pending, observations, events, mutations,
             committed_at, projection, checkpoint_digest, commit_digest,
-            canonicalize(root),
+            canonicalize(root) if payload is None else payload,
         )
         self._validate_local(commit)
         if calculate_commit_sha256(commit) != commit.commit_sha256:
             raise ValidationError("engine commit digest mismatch")
         return commit
 
-    def _event(self, value: Any) -> RecordedEvent:
+    def _event(self, value: Any, payload: bytes | None = None) -> RecordedEvent:
         root = exact_object(value, {
             "sequence_number", "source_id", "schema_version", "event_type",
             "observed_time", "condition_epoch_id", "fields",
@@ -269,10 +289,12 @@ class EngineCommitParser:
         if not isinstance(fields, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in fields.items()):
             raise ValidationError("event fields must be a string map")
         typed = self.registry.typed_fields(schema, fields)
-        self.registry.validate_event_size(root, schema)
+        if payload is None:
+            payload = canonicalize(root)
+        self.registry.validate_event_size(len(payload), schema)
         return RecordedEvent(
             sequence, source_id, schema_version, event_type, _time(root["observed_time"]),
-            epoch, dict(fields), typed, canonicalize(root),
+            epoch, dict(fields), typed, payload,
         )
 
     def _observation(self, value: Any) -> SourceObservation:

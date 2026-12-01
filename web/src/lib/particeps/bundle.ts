@@ -27,7 +27,8 @@ import {
 } from './generated/event-source-registry.ts';
 import { parseStrictEmbeddedJson } from './wire-json';
 
-const MAGIC = 'PTCEXP01';
+const WHOLE_BUNDLE_MAGIC = 'PTCEXP01';
+const FRAMED_BUNDLE_MAGIC = 'PTCEXP02';
 const FIXED_HEADER_BYTES = 70;
 const BUNDLE_ID_BYTES = 16;
 const DIGEST_BYTES = 32;
@@ -35,6 +36,9 @@ const NONCE_BYTES = 12;
 const WRAPPED_KEY_BYTES = 80;
 const TAG_BYTES = 16;
 const CONTENT_KEY_BYTES = 32;
+const FRAME_PREFIX_BYTES = 8;
+const MAXIMUM_FRAME_PLAINTEXT_BYTES = 256 * 1024;
+const MAXIMUM_FRAME_COMPRESSED_BYTES = MAXIMUM_FRAME_PLAINTEXT_BYTES + 1024;
 const MINIMUM_KEY_ID_BYTES = 3;
 const MAXIMUM_KEY_ID_BYTES = 64;
 const MAXIMUM_INT64 = 9_223_372_036_854_775_807n;
@@ -107,8 +111,8 @@ export function isRuntimeComponentKind(value: string): value is typeof COMPONENT
   return COMPONENT_KIND_ORDER.has(value as typeof COMPONENT_KINDS[number]);
 }
 
-// Browser-only memory policy, not a Protocol wire limit. Automatic uploads happen to share this
-// bound; larger manual exports remain valid and belong in the streaming particeps-analysis CLI.
+// Browser-only memory policy for both the container and its expanded document. Larger exports
+// belong in the streaming particeps-analysis CLI.
 export const MAXIMUM_BROWSER_PREVIEW_BYTES = 33_554_432;
 export const BUNDLE_FORMAT = 'particeps-research-bundle-v1';
 
@@ -291,9 +295,8 @@ export async function openBundle(
   if (bytes.length < FIXED_HEADER_BYTES + MINIMUM_KEY_ID_BYTES + WRAPPED_KEY_BYTES + TAG_BYTES) {
     return failed('not_a_bundle');
   }
-  for (let index = 0; index < MAGIC.length; index += 1) {
-    if (bytes[index] !== MAGIC.charCodeAt(index)) return failed('not_a_bundle');
-  }
+  const magic = String.fromCharCode(...bytes.subarray(0, WHOLE_BUNDLE_MAGIC.length));
+  if (magic !== WHOLE_BUNDLE_MAGIC && magic !== FRAMED_BUNDLE_MAGIC) return failed('not_a_bundle');
 
   const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const keyIdLength = header.getUint16(56);
@@ -333,7 +336,8 @@ export async function openBundle(
     return failed('wrong_key');
   }
 
-  const context = bundleContext(bundleId, digestHex, keyId);
+  const bundleInfo = bundleContext(bundleId, digestHex, keyId);
+  const context = magic === FRAMED_BUNDLE_MAGIC ? concat(UTF8.encode(magic), bundleInfo) : bundleInfo;
   const contentKey = await unwrap(wrapped, recipientPublic, recipientPrivate, context);
   if (!contentKey) return failed('unwrap_failed');
 
@@ -342,15 +346,11 @@ export async function openBundle(
     const key = await crypto.subtle.importKey('raw', source(contentKey), 'AES-GCM', false, [
       'decrypt'
     ]);
-    plaintext = new Uint8Array(
-      await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: source(nonce), tagLength: 128, additionalData: source(context) },
-        key,
-        source(body)
-      )
-    );
-  } catch {
-    return failed('tag_failed');
+    plaintext = magic === FRAMED_BUNDLE_MAGIC
+      ? await decryptFramedBody(body, key, nonce, context)
+      : await decryptGcm(body, key, nonce, context);
+  } catch (error) {
+    return failed(error instanceof FramedBodyError ? error.failure : 'tag_failed');
   }
 
   let text: string;
@@ -366,6 +366,101 @@ export async function openBundle(
   return document
     ? { ok: true, bundle: { keyId, document, text, bytes: plaintext.length } }
     : failed('unreadable');
+}
+
+async function decryptGcm(
+  ciphertext: Uint8Array,
+  key: CryptoKey,
+  nonce: Uint8Array,
+  aad: Uint8Array
+): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: source(nonce), tagLength: 128, additionalData: source(aad) },
+    key,
+    source(ciphertext)
+  ));
+}
+
+class FramedBodyError extends Error {
+  constructor(readonly failure: 'too_large' | 'unreadable') {
+    super(failure);
+  }
+}
+
+async function decryptFramedBody(
+  body: Uint8Array,
+  key: CryptoKey,
+  baseNonce: Uint8Array,
+  context: Uint8Array
+): Promise<Uint8Array> {
+  const data = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  const nonce = Uint8Array.from(baseNonce);
+  const nonceView = new DataView(nonce.buffer);
+  const baseCounter = nonceView.getBigUint64(4);
+  const aad = new Uint8Array(context.length + 8 + FRAME_PREFIX_BYTES);
+  aad.set(context);
+  const aadView = new DataView(aad.buffer);
+  const chunks: Uint8Array[] = [];
+  let expandedBytes = 0;
+  let offset = 0;
+  for (let sequence = 0n; ; sequence += 1n) {
+    if (body.length - offset < FRAME_PREFIX_BYTES + TAG_BYTES) throw new Error('Truncated frame');
+    const plaintextLength = data.getUint32(offset);
+    const compressedLength = data.getUint32(offset + 4);
+    const frameEnd = offset + FRAME_PREFIX_BYTES + compressedLength + TAG_BYTES;
+    if (plaintextLength > MAXIMUM_FRAME_PLAINTEXT_BYTES ||
+        compressedLength > MAXIMUM_FRAME_COMPRESSED_BYTES ||
+        (plaintextLength === 0) !== (compressedLength === 0) ||
+        frameEnd > body.length) throw new Error('Invalid frame length');
+
+    nonceView.setBigUint64(4, baseCounter ^ sequence);
+    aadView.setBigUint64(context.length, sequence);
+    aad.set(body.subarray(offset, offset + FRAME_PREFIX_BYTES), context.length + 8);
+    const compressed = await decryptGcm(body.subarray(offset + FRAME_PREFIX_BYTES, frameEnd), key, nonce, aad);
+    if (plaintextLength === 0) {
+      if (frameEnd !== body.length) throw new Error('Bytes after the terminal frame');
+      break;
+    }
+
+    expandedBytes += plaintextLength;
+    if (expandedBytes > MAXIMUM_BROWSER_PREVIEW_BYTES) throw new FramedBodyError('too_large');
+    chunks.push(await inflateFrame(compressed, plaintextLength));
+    offset = frameEnd;
+  }
+  const plaintext = new Uint8Array(expandedBytes);
+  let written = 0;
+  for (const chunk of chunks) {
+    plaintext.set(chunk, written);
+    written += chunk.length;
+  }
+  return plaintext;
+}
+
+async function inflateFrame(compressed: Uint8Array<ArrayBuffer>, expectedBytes: number): Promise<Uint8Array> {
+  // Read the decompressor incrementally so a false size cannot allocate the expanded stream.
+  const plaintext = new Uint8Array(expectedBytes);
+  let written = 0;
+  try {
+    const reader = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value.length > expectedBytes - written) {
+          await reader.cancel();
+          throw new Error('Frame expanded beyond its declared length');
+        }
+        plaintext.set(value, written);
+        written += value.length;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  } catch {
+    throw new FramedBodyError('unreadable');
+  }
+  if (written !== expectedBytes) throw new FramedBodyError('unreadable');
+  return plaintext;
 }
 
 /** Diagnostic only after authenticated decryption; it does not permit an alternate registry. */

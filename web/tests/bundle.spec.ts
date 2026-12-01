@@ -1,8 +1,11 @@
+import { createCipheriv } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { deflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   bundleContext,
   isRuntimeComponentKind,
+  MAXIMUM_BROWSER_PREVIEW_BYTES,
   openBundle,
   verifySourceObservationEventOrder
 } from '../src/lib/particeps/bundle';
@@ -32,8 +35,9 @@ const configuration = parseConfiguration(
 );
 const bundle = corpus.valid.bundle;
 const container = bytes(bundle.container_hex);
+const documentBytes = bytes(bundle.document_jcs_utf8_hex);
 
-describe('PTCEXP01 Protocol v1 EngineCommit reader', () => {
+describe('Protocol v1 EngineCommit reader', () => {
   it('keeps random selection as an engine input rather than a component kind', () => {
     expect(isRuntimeComponentKind('TIMER')).toBe(true);
     expect(isRuntimeComponentKind('AUTOMATION_CHECKPOINT')).toBe(true);
@@ -174,3 +178,107 @@ describe('PTCEXP01 Protocol v1 EngineCommit reader', () => {
     )).toEqual({ ok: false, failure: 'not_a_bundle' });
   });
 });
+
+describe('PTCEXP02 compression and authenticated framing', () => {
+  it('opens separate frames as one unchanged canonical document', async () => {
+    const frames = framedBundle([
+      compressedFrame(documentBytes.subarray(0, 1003)),
+      compressedFrame(documentBytes.subarray(1003))
+    ]);
+    const result = await openBundle(Buffer.concat(frames), configuration, bundle.researcher_private_key_base64url);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.bundle.text).toBe(new TextDecoder().decode(documentBytes));
+    expect(result.bundle.bytes).toBe(documentBytes.length);
+  });
+
+  it('authenticates lengths, sequence, terminal tag, and EOF', async () => {
+    const [header, first, second, end] = framedBundle([
+      compressedFrame(documentBytes.subarray(0, 1003)),
+      compressedFrame(documentBytes.subarray(1003))
+    ]);
+    const mutatedLength = Buffer.from(first);
+    mutatedLength[3] ^= 1;
+    const mutatedEnd = Buffer.from(end);
+    mutatedEnd[mutatedEnd.length - 1] ^= 1;
+    const rejected = [
+      [header, mutatedLength, second, end],
+      [header, second, first, end],
+      [header, first, second],
+      [header, first, second, mutatedEnd],
+      [header, first, second, end, Buffer.of(0)]
+    ];
+    for (const frames of rejected) {
+      await expect(openBundle(Buffer.concat(frames), configuration, bundle.researcher_private_key_base64url))
+        .resolves.toEqual({ ok: false, failure: 'tag_failed' });
+    }
+    const legacyWithNewMagic = Buffer.from(container);
+    legacyWithNewMagic.write('PTCEXP02');
+    await expect(openBundle(legacyWithNewMagic, configuration, bundle.researcher_private_key_base64url))
+      .resolves.toEqual({ ok: false, failure: 'unwrap_failed' });
+  });
+
+  it('rejects authenticated zlib trailing bytes, early EOF, and false expanded length', async () => {
+    const frame = compressedFrame(documentBytes);
+    const invalid = [
+      { ...frame, compressed: Buffer.concat([frame.compressed, Buffer.of(0)]) },
+      { ...frame, compressed: frame.compressed.subarray(0, -1) },
+      { ...frame, expandedLength: frame.expandedLength + 1 },
+      { ...frame, expandedLength: 16_384, compressed: deflateSync(Buffer.alloc(32_768)) }
+    ];
+    for (const malformed of invalid) {
+      const frames = framedBundle([malformed]);
+      await expect(openBundle(Buffer.concat(frames), configuration, bundle.researcher_private_key_base64url))
+        .resolves.toEqual({ ok: false, failure: 'unreadable' });
+    }
+  });
+
+  it('applies the preview limit to expanded bytes', async () => {
+    const frame = compressedFrame(Buffer.alloc(256 * 1024));
+    const frames = framedBundle(Array(MAXIMUM_BROWSER_PREVIEW_BYTES / frame.expandedLength + 1).fill(frame));
+    const packed = Buffer.concat(frames);
+    expect(packed.length).toBeLessThan(MAXIMUM_BROWSER_PREVIEW_BYTES);
+    await expect(openBundle(packed, configuration, bundle.researcher_private_key_base64url))
+      .resolves.toEqual({ ok: false, failure: 'too_large' });
+  });
+});
+
+type FixtureFrame = { expandedLength: number; compressed: Buffer };
+const compressedFrame = (plaintext: Uint8Array): FixtureFrame => ({
+  expandedLength: plaintext.length, compressed: deflateSync(plaintext, { level: 1 })
+});
+
+// RFC 9180 fixture: deterministic sender secret 0x11 repeated, content key 0x42 repeated,
+// recipient and canonical bundle context from the Protocol v1 corpus, prefixed by PTCEXP02.
+const wrappedFramedKey = Buffer.from(
+  '7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1399d' +
+  'baca2d4fb1906f79c192861b32dae1d0b25004fdeff6fd0d24799e36123187df5f' +
+  'b332fe437304dedf53de52a4525', 'hex'
+);
+let fixtureNonce = 0;
+
+function framedBundle(frames: FixtureFrame[]): Buffer[] {
+  const legacyKeyIdEnd = 70 + new DataView(container.buffer).getUint16(56);
+  const header = Buffer.concat([container.subarray(0, legacyKeyIdEnd), wrappedFramedKey]);
+  header.write('PTCEXP02', 0);
+  header.writeUInt32BE(++fixtureNonce, 58);
+  const info = Buffer.from('PTCEXP02' + JSON.stringify({
+    bundle_format: 'particeps-research-bundle-v1',
+    bundle_id: '00000000-0000-4000-8000-000000000099',
+    configuration_sha256: header.toString('hex', 24, 56),
+    researcher_key_id: 'vector-hpke'
+  }));
+  const encoded = [...frames, { expandedLength: 0, compressed: Buffer.alloc(0) }].map((frame, index) => {
+    const nonce = Buffer.from(header.subarray(58, 70));
+    nonce.writeBigUInt64BE(nonce.readBigUInt64BE(4) ^ BigInt(index), 4);
+    const sequence = Buffer.alloc(8);
+    sequence.writeBigUInt64BE(BigInt(index));
+    const lengths = Buffer.alloc(8);
+    lengths.writeUInt32BE(frame.expandedLength, 0);
+    lengths.writeUInt32BE(frame.compressed.length, 4);
+    const cipher = createCipheriv('aes-256-gcm', Buffer.alloc(32, 0x42), nonce);
+    cipher.setAAD(Buffer.concat([info, sequence, lengths]));
+    return Buffer.concat([lengths, cipher.update(frame.compressed), cipher.final(), cipher.getAuthTag()]);
+  });
+  return [header, ...encoded];
+}

@@ -5,14 +5,17 @@ Cloudflare Worker, one deployment-fixed `POST` path, and one R2 binding. The nor
 bundle, and receipt contract, including complete commit boundaries, is
 [`../protocol/v1/README.md`](../protocol/v1/README.md).
 
-The Worker accepts a bounded `PTCEXP01` ciphertext stream and stores it under its bundle UUID. It
-checks the Protocol v1 content headers, untrusted routing claims, visible outer bundle identities,
-actual byte count, and SHA-256. It never buffers a complete bundle. A bundle UUID is written once
+The Worker accepts bounded `PTCEXP02` and `PTCEXP01` ciphertext streams and stores each under its
+bundle UUID. It checks the Protocol v1 content headers, untrusted routing claims, visible outer
+bundle identities, actual byte count, and SHA-256. It never buffers a complete bundle. A bundle UUID is written once
 and never overwritten: an exact replay returns the original receipt, and reuse with different bytes
 or metadata is refused. The exact status codes and receipt fields are in
 [`../protocol/v1/README.md`](../protocol/v1/README.md). No success response is produced before the
 R2 operation has completed. The verifier feeds R2 through a `FixedLengthStream`, preserving
 backpressure while meeting R2's requirement that streamed uploads have a known length.
+
+Deploy this receiver before rolling out Android clients that write `PTCEXP02` for automatically
+uploaded studies. Staged `PTCEXP01` uploads remain valid during the rollout.
 
 The application-header vocabulary is closed-world. The eleven Protocol v1 headers are `Content-Type`,
 `Content-Length`, `Content-Digest`, and the eight `X-Particeps-*` routing claims. `Content-Type`

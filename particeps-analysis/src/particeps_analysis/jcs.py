@@ -7,6 +7,7 @@ so rejecting every JSON float gives a considerably smaller and safer implementat
 from __future__ import annotations
 
 import json
+from json.encoder import encode_basestring
 from typing import Any
 
 from .errors import ValidationError
@@ -80,7 +81,10 @@ def parse_embedded_json(text: str) -> Any:
 def canonicalize(value: Any) -> bytes:
     """Encode the Protocol v1 integral-only JCS subset."""
 
-    return _encode(value).encode("utf-8")
+    try:
+        return _encode(value).encode("utf-8", errors="strict")
+    except UnicodeEncodeError as error:
+        raise ValidationError("JSON contains an unpaired surrogate") from error
 
 
 def _encode(value: Any) -> str:
@@ -95,8 +99,7 @@ def _encode(value: Any) -> str:
     if isinstance(value, float):
         raise ValidationError("floating-point JSON numbers are forbidden")
     if isinstance(value, str):
-        _validate_unicode(value)
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        return encode_basestring(value)
     if isinstance(value, list):
         return "[" + ",".join(_encode(item) for item in value) + "]"
     if isinstance(value, dict):
@@ -109,14 +112,6 @@ def _encode(value: Any) -> str:
             + "}"
         )
     raise ValidationError(f"unsupported JSON type: {type(value).__name__}")
-
-
-def _validate_unicode(value: str) -> None:
-    try:
-        value.encode("utf-8", errors="strict")
-        value.encode("utf-16-be", errors="strict")
-    except UnicodeEncodeError as error:
-        raise ValidationError("JSON contains an unpaired surrogate") from error
 
 
 def exact_object(value: Any, keys: set[str], name: str) -> dict[str, Any]:

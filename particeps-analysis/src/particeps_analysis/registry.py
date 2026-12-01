@@ -212,8 +212,8 @@ class EventSourceRegistry:
             name, value, descriptor, maximum_encoded_bytes
         )
 
-    def validate_event_size(self, event: Mapping[str, Any], schema: EventSchema) -> None:
-        if len(canonicalize(event)) > schema.maximum_encoded_event_bytes:
+    def validate_event_size(self, encoded_bytes: int, schema: EventSchema) -> None:
+        if encoded_bytes > schema.maximum_encoded_event_bytes:
             raise ValidationError("event exceeds registry maximum_encoded_event_bytes")
 
 

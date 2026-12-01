@@ -3,7 +3,10 @@ export const BUNDLE_MEDIA_TYPE = "application/vnd.particeps.research-bundle";
 export const MAXIMUM_BODY_BYTES = 32 * 1024 * 1024;
 const MINIMUM_BODY_BYTES = 170;
 
-const MAGIC = new TextEncoder().encode("PTCEXP01");
+const SINGLE_MESSAGE_MAGIC = new TextEncoder().encode("PTCEXP01");
+const COMPRESSED_FRAMES_MAGIC = new TextEncoder().encode("PTCEXP02");
+const GCM_TAG_BYTES = 16;
+const FRAME_HEADER_BYTES = 8;
 const MAXIMUM_SIGNED_64 = 9_223_372_036_854_775_807n;
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const LOWER_HEX_256 = /^[0-9a-f]{64}$/;
@@ -263,7 +266,11 @@ export function requiredOuterPrefixLength(prefix: Uint8Array): number {
 export function verifyOuterPrefix(prefix: Uint8Array, claims: UploadClaims): void {
   const requiredLength = requiredOuterPrefixLength(prefix);
   if (prefix.length < requiredLength) throw new RequestViolation("Bundle outer header is truncated");
-  if (!equalBytes(prefix.subarray(0, 8), MAGIC)) throw new RequestViolation("Bundle magic is invalid");
+  const magic = prefix.subarray(0, 8);
+  const compressedFrames = equalBytes(magic, COMPRESSED_FRAMES_MAGIC);
+  if (!compressedFrames && !equalBytes(magic, SINGLE_MESSAGE_MAGIC)) {
+    throw new RequestViolation("Bundle magic is invalid");
+  }
 
   const outerBundleId = uuidFromBytes(prefix.subarray(8, 24));
   const outerConfigurationSha256 = bytesToHex(prefix.subarray(24, 56));
@@ -284,7 +291,8 @@ export function verifyOuterPrefix(prefix: Uint8Array, claims: UploadClaims): voi
   if (outerResearcherKeyId !== claims.researcherKeyId) {
     throw new RequestViolation("Outer researcher key ID mismatch");
   }
-  if (claims.byteCount <= 150 + keyIdBytes.length + 16) {
+  const minimumBody = compressedFrames ? 2 * (FRAME_HEADER_BYTES + GCM_TAG_BYTES) : GCM_TAG_BYTES;
+  if (claims.byteCount <= 150 + keyIdBytes.length + minimumBody) {
     throw new RequestViolation("Bundle ciphertext is truncated");
   }
 }

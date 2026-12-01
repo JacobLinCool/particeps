@@ -14,6 +14,7 @@ import cool.jacoblin.particeps.core.model.StudyStoreRecoveryException
 import cool.jacoblin.particeps.core.model.StudyStoreRecoveryFailure
 import cool.jacoblin.particeps.core.model.toLowerHex
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
@@ -22,10 +23,12 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Collections
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -42,8 +45,8 @@ import kotlinx.coroutines.withContext
 internal const val ENGINE_KEY_ALIAS_PREFIX = "particeps-engine-"
 
 /**
- * Layout-3 encrypted study store. Complete [EngineCommit] frames are the incremental truth;
- * snapshots are bounded recovery caches and can only advance by replaying authenticated frames.
+ * Complete [EngineCommit] frames are the incremental truth. New segments compress each commit
+ * before encryption and use one Keystore-wrapped data key per segment.
  */
 class EncryptedExperimentStore internal constructor(
     private val rootDirectory: File,
@@ -113,12 +116,13 @@ class EncryptedExperimentStore internal constructor(
     private var pendingBytes: Long? = null
     private var commitLogBytes: Long? = null
     private var writable: WritableSegment? = null
+    private var commitEncryptor: Cipher? = null
 
     init {
         require(maximumLocalBytes in MINIMUM_LOCAL_BYTES..MAXIMUM_LOCAL_BYTES) {
             "Invalid storage quota"
         }
-        require(maximumSegmentBytes in SEGMENT_HEADER_BYTES + 1..MAXIMUM_SEGMENT_BYTES) {
+        require(maximumSegmentBytes in COMPRESSED_SEGMENT_HEADER_BYTES + 1..MAXIMUM_SEGMENT_BYTES) {
             "Invalid commit segment bound"
         }
     }
@@ -423,16 +427,12 @@ class EncryptedExperimentStore internal constructor(
             }
         }
         validateSuccessor(current, commit, successor)
-        val encoded = EngineDataJsonCodec.encodeCommit(commit)
-        require(encoded.size <= MAXIMUM_COMMIT_BYTES) { "Engine commit exceeds the frame contract" }
+        val encoded = CompressedCommitPayload.encode(EngineDataJsonCodec.encodeCommit(commit))
         val key = existingKeyOrThrow()
         val commitDigest = commit.commitSha256.hexToBytes()
-        val encrypted = encryptCommit(encoded, commit.commitSequence, commitDigest, key)
+        val segment = writableSegment(FRAME_FIXED_BYTES + encoded.size + GCM_TAG_BYTES, key)
+        val encrypted = encryptCommit(encoded, commit.commitSequence, commitDigest, segment)
         val frame = encodeFrame(commit.commitSequence, encrypted, commitDigest)
-        require(storageBytes() + frame.size <= maximumLocalBytes - SNAPSHOT_RESERVE_BYTES) {
-            "Study commit quota exceeded"
-        }
-        val segment = writableSegment(frame.size)
         var appendedExactly = true
         try {
             appendFrame(segment.segment.file, frame)
@@ -749,8 +749,9 @@ class EncryptedExperimentStore internal constructor(
         // File lengths are already captured for recovery. Progress needs no counting/decryption pass.
         val progress = onProgress?.let { RecoveryScanProgress(selectedSegments.sumOf { it.length }, it) }
         progress?.update(0)
-        // One reader owns this cipher. Each frame still initializes its own IV/AAD and verifies GCM.
-        val decryptor = Cipher.getInstance(CIPHER_TRANSFORMATION)
+        // Keep separate provider contexts for the Keystore and software keys within each scan.
+        val legacyDecryptor by lazy { Cipher.getInstance(CIPHER_TRANSFORMATION) }
+        val compressedDecryptor by lazy { Cipher.getInstance(CIPHER_TRANSFORMATION) }
         var precedingBytes = 0L
         var previousSequence: Long? = null
         var reachedUpperBound = false
@@ -764,9 +765,13 @@ class EncryptedExperimentStore internal constructor(
             val isLastSegment = segmentPosition == selectedSegments.lastIndex
             var truncateAt: Long? = null
             DataInputStream(BufferedInputStream(FileInputStream(segment.file), SCAN_BUFFER_BYTES)).use { input ->
-                validateSegmentHeader(input, segment.index)
-                var offset = SEGMENT_HEADER_BYTES.toLong()
+                val header = readSegmentHeader(input, segment.index)
+                // Also authenticate an empty segment's key during recovery before accepting it.
+                val dataKey = lazy { header.wrappedKey?.let { unwrapSegmentKey(it, segment.index, key) } }
+                if (recoverTail && header.wrappedKey != null) checkNotNull(dataKey.value)
+                var offset = header.size
                 val length = captured.length
+                require(offset <= length) { "Commit segment header is truncated" }
                 while (offset < length) {
                     checkCancellation()
                     val frameStart = offset
@@ -780,7 +785,7 @@ class EncryptedExperimentStore internal constructor(
                     val sequence = input.readLong()
                     val ciphertextBytes = input.readInt()
                     offset += Long.SIZE_BYTES + Int.SIZE_BYTES
-                    require(ciphertextBytes in MINIMUM_COMMIT_CIPHERTEXT_BYTES..MAXIMUM_COMMIT_CIPHERTEXT_BYTES) {
+                    require(ciphertextBytes in MINIMUM_COMMIT_CIPHERTEXT_BYTES..header.maximumCiphertextBytes) {
                         "Invalid encrypted commit size"
                     }
                     val remainingBytes = IV_BYTES.toLong() + ciphertextBytes + COMMIT_DIGEST_BYTES
@@ -810,7 +815,13 @@ class EncryptedExperimentStore internal constructor(
                     previousSequence = sequence
                     val commit = sealed?.let { frame ->
                         val digestHex = frame.digest.toLowerHex()
-                        val plaintext = decryptCommit(decryptor, frame.iv, frame.ciphertext, sequence, frame.digest, key)
+                        val segmentKey = dataKey.value
+                        val plaintext = if (segmentKey == null) {
+                            decryptCommit(legacyDecryptor, frame, commitAad(sequence, frame.digest), key)
+                        } else {
+                            val aad = commitAad(sequence, frame.digest, segment.index)
+                            CompressedCommitPayload.decode(decryptCommit(compressedDecryptor, frame, aad, segmentKey))
+                        }
                         EngineDataJsonCodec.decodeCommit(plaintext).also { decoded ->
                             require(decoded.commitSequence == sequence && decoded.commitSha256 == digestHex) {
                                 "Encrypted commit frame identity mismatch"
@@ -845,15 +856,46 @@ class EncryptedExperimentStore internal constructor(
         }
     }
 
-    private fun writableSegment(frameBytes: Int): WritableSegment {
-        var segment = writable ?: run {
-            fileSystem.ensureDirectory(commitDirectory)
-            segments().lastOrNull()?.let { WritableSegment(it, it.file.length()) } ?: createSegment(1)
+    private fun writableSegment(frameBytes: Int, key: SecretKey): WritableSegment {
+        val cached = writable
+        if (cached != null && cached.fits(frameBytes)) {
+            requireQuota(frameBytes.toLong())
+            return cached
         }
-        if (segment.bytes + frameBytes > maximumSegmentBytes) {
-            segment = createSegment(segment.segment.index + 1)
+        val last = cached?.segment ?: segments().lastOrNull()
+        val length = cached?.bytes ?: last?.file?.length() ?: 0L
+        if (cached == null && last != null) {
+            val header = DataInputStream(FileInputStream(last.file)).use { readSegmentHeader(it, last.index) }
+            val wrappedKey = header.wrappedKey
+            if (wrappedKey != null) {
+                val reopened = WritableSegment(last, length, unwrapSegmentKey(wrappedKey, last.index, key))
+                if (reopened.fits(frameBytes)) {
+                    requireQuota(frameBytes.toLong())
+                    return reopened
+                }
+            } else if (length == header.size) {
+                // An interrupted old writer may have published a segment header without a commit.
+                // Reuse its index so it cannot become an empty interior segment after upgrading.
+                requireQuota(frameBytes.toLong() + COMPRESSED_SEGMENT_HEADER_BYTES - length)
+                forgetCommitLogLayout()
+                fileSystem.deleteIfExists(last.file)
+                check(!fileSystem.exists(last.file)) { "Cannot remove the empty legacy segment" }
+                fileSystem.syncDirectory(commitDirectory)
+                return createSegment(last.index, key)
+            }
         }
-        return segment
+        requireQuota(frameBytes.toLong() + COMPRESSED_SEGMENT_HEADER_BYTES)
+        fileSystem.ensureDirectory(commitDirectory)
+        return createSegment((last?.index ?: 0) + 1, key)
+    }
+
+    private fun WritableSegment.fits(frameBytes: Int): Boolean =
+        bytes == COMPRESSED_SEGMENT_HEADER_BYTES || bytes + frameBytes <= maximumSegmentBytes
+
+    private fun requireQuota(additionalBytes: Long) {
+        require(storageBytes() + additionalBytes <= maximumLocalBytes - SNAPSHOT_RESERVE_BYTES) {
+            "Study commit quota exceeded"
+        }
     }
 
     /** Advances the cached layout by one exactly acknowledged append; a forgotten one stays forgotten. */
@@ -871,41 +913,46 @@ class EncryptedExperimentStore internal constructor(
      * A new segment may leave an atomic-write witness beside it, which the next append's directory
      * listing must still refuse, so creating one forgets the cached layout.
      */
-    private fun createSegment(index: Int): WritableSegment {
+    private fun createSegment(index: Int, key: SecretKey): WritableSegment {
         forgetCommitLogLayout()
         require(index in 1..MAXIMUM_SEGMENT_INDEX) { "Commit segment index exhausted" }
         val file = commitDirectory.resolve("commits-${index.toString().padStart(8, '0')}.ptcs")
         require(!file.exists()) { "Commit segment already exists" }
-        val header = ByteBuffer.allocate(SEGMENT_HEADER_BYTES)
-            .put(SEGMENT_HEADER)
-            .putInt(index)
-            .array()
-        AcknowledgedAtomicFile(file, fileSystem).write(header)
-        return WritableSegment(Segment(index, file), header.size.toLong())
+        val dataKey = ByteArray(SEGMENT_KEY_BYTES).also(RANDOM::nextBytes)
+        val segmentKey = SecretKeySpec(dataKey, "AES")
+        val wrappedKey = try {
+            encryptDocument(dataKey, key, compressedSegmentIdentity(index))
+        } finally {
+            dataKey.fill(0)
+        }
+        check(wrappedKey.size.toLong() == COMPRESSED_SEGMENT_HEADER_BYTES)
+        AcknowledgedAtomicFile(file, fileSystem).write(wrappedKey)
+        return WritableSegment(Segment(index, file), wrappedKey.size.toLong(), segmentKey)
     }
 
-    private fun segmentSummaries(): List<SegmentSummary> = segments().map { segment ->
-        val range = segmentCommitHeaderRange(segment)
-        require(!range.isEmpty()) { "Empty commit segment cannot be reclaimed" }
-        SegmentSummary(
-            segment = segment,
-            firstCommit = range.first,
-            lastCommit = range.last,
-            bytes = segment.file.length(),
-        )
+    private fun segmentSummaries(): List<SegmentSummary> {
+        val segments = segments()
+        return segments.mapIndexedNotNull { position, segment ->
+            val range = segmentCommitHeaderRange(segment)
+            if (range.isEmpty()) {
+                require(position == segments.lastIndex) { "Empty interior commit segment" }
+                return@mapIndexedNotNull null
+            }
+            SegmentSummary(segment, range.first, range.last, segment.file.length())
+        }
     }
 
     private fun segmentCommitHeaderRange(segment: Segment): LongRange {
         var first: Long? = null
         var last: Long? = null
         DataInputStream(BufferedInputStream(FileInputStream(segment.file))).use { input ->
-            validateSegmentHeader(input, segment.index)
+            val header = readSegmentHeader(input, segment.index)
             val length = segment.file.length()
-            var offset = SEGMENT_HEADER_BYTES.toLong()
+            var offset = header.size
             while (offset < length) {
                 val sequence = input.readLong()
                 val ciphertextBytes = input.readInt()
-                require(ciphertextBytes in MINIMUM_COMMIT_CIPHERTEXT_BYTES..MAXIMUM_COMMIT_CIPHERTEXT_BYTES)
+                require(ciphertextBytes in MINIMUM_COMMIT_CIPHERTEXT_BYTES..header.maximumCiphertextBytes)
                 input.skipFully(IV_BYTES + ciphertextBytes + COMMIT_DIGEST_BYTES)
                 offset += FRAME_FIXED_BYTES + ciphertextBytes
                 if (first == null) first = sequence
@@ -916,24 +963,47 @@ class EncryptedExperimentStore internal constructor(
     }
 
     private fun repairSegmentResidue() {
-        val residueIndices = segmentEntries().mapNotNull { file ->
+        val entries = segmentEntries()
+        val residueIndices = entries.mapNotNull { file ->
             (SEGMENT_PENDING_PATTERN.matchEntire(file.name)
                 ?: SEGMENT_REPLACEMENT_PATTERN.matchEntire(file.name))
                 ?.groupValues?.get(1)?.toInt()
         }.toSet()
+        if (residueIndices.isEmpty()) return
+        val finalIndex = maxOf(
+            residueIndices.max(),
+            entries.mapNotNull { SEGMENT_PATTERN.matchEntire(it.name)?.groupValues?.get(1)?.toInt() }.maxOrNull() ?: 0,
+        )
         residueIndices.forEach { index ->
             val base = commitDirectory.resolve("commits-${index.toString().padStart(8, '0')}.ptcs")
             val atomic = AcknowledgedAtomicFile(base, fileSystem)
             val candidates = atomic.candidates()
             require(candidates.isNotEmpty()) { "Commit segment residue has no candidate" }
-            candidates.forEach { validateSegmentHeader(it.bytes, index) }
             val authoritative = candidates.maxBy { it.bytes.size }
             require(candidates.all { authoritative.bytes.hasPrefix(it.bytes) }) {
                 "Commit segment candidates do not share one append-only history"
             }
+            val acknowledged = candidates.singleOrNull { it.role == AcknowledgedFileCandidateRole.BASE }
+            if (acknowledged == null && index == finalIndex && isIncompleteSegmentHeader(authoritative.bytes, index)) {
+                // Segment creation publishes the header before appending anything. A crash writing
+                // the final header can leave prefix witnesses and no base. They contain no commit.
+                atomic.delete()
+                return@forEach
+            }
+            if (acknowledged != null && acknowledged != authoritative) {
+                DataInputStream(ByteArrayInputStream(acknowledged.bytes)).use { readSegmentHeader(it, index) }
+            }
+            DataInputStream(ByteArrayInputStream(authoritative.bytes)).use { readSegmentHeader(it, index) }
             atomic.write(authoritative.bytes)
         }
     }
+
+    private fun isIncompleteSegmentHeader(bytes: ByteArray, index: Int): Boolean =
+        isIncompleteHeader(bytes, segmentIdentity(LEGACY_SEGMENT_MAGIC, index), SEGMENT_IDENTITY_BYTES.toLong()) ||
+            isIncompleteHeader(bytes, compressedSegmentIdentity(index), COMPRESSED_SEGMENT_HEADER_BYTES)
+
+    private fun isIncompleteHeader(bytes: ByteArray, identity: ByteArray, headerBytes: Long): Boolean =
+        bytes.size < headerBytes && (0 until minOf(bytes.size, identity.size)).all { bytes[it] == identity[it] }
 
     private fun segments(): List<Segment> = segmentEntries().map { file ->
         val residue = SEGMENT_PENDING_PATTERN.matchEntire(file.name)
@@ -965,38 +1035,36 @@ class EncryptedExperimentStore internal constructor(
         plaintext: ByteArray,
         sequence: Long,
         commitDigest: ByteArray,
-        key: SecretKey,
-    ): EncryptedCommit {
-        val aad = commitAad(sequence, commitDigest)
-        val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION).apply {
-            init(Cipher.ENCRYPT_MODE, key)
-            updateAAD(aad)
-        }
-        check(cipher.iv.size == IV_BYTES) { "Android Keystore returned an invalid GCM IV" }
-        return EncryptedCommit(cipher.iv, cipher.doFinal(plaintext))
+        segment: WritableSegment,
+    ): EncryptedCommit = (commitEncryptor ?: Cipher.getInstance(CIPHER_TRANSFORMATION).also {
+        commitEncryptor = it
+    }).run {
+        init(Cipher.ENCRYPT_MODE, segment.dataKey)
+        updateAAD(commitAad(sequence, commitDigest, segment.segment.index))
+        check(iv.size == IV_BYTES) { "Invalid commit GCM IV" }
+        EncryptedCommit(iv, doFinal(plaintext))
     }
 
     private fun decryptCommit(
         cipher: Cipher,
-        iv: ByteArray,
-        ciphertext: ByteArray,
-        sequence: Long,
-        commitDigest: ByteArray,
+        frame: SealedFrame,
+        aad: ByteArray,
         key: SecretKey,
     ): ByteArray = cipher.run {
-        init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-        updateAAD(commitAad(sequence, commitDigest))
-        doFinal(ciphertext)
+        init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, frame.iv))
+        updateAAD(aad)
+        doFinal(frame.ciphertext)
     }
 
-    private fun commitAad(sequence: Long, commitDigest: ByteArray): ByteArray = ByteBuffer.allocate(
-        SEGMENT_HEADER.size + opaqueIdBytes.size + Long.SIZE_BYTES + COMMIT_DIGEST_BYTES,
-    )
-        .put(SEGMENT_HEADER)
-        .put(opaqueIdBytes)
-        .putLong(sequence)
-        .put(commitDigest)
-        .array()
+    private fun commitAad(sequence: Long, commitDigest: ByteArray, segmentIndex: Int? = null): ByteArray {
+        val identity = if (segmentIndex == null) LEGACY_SEGMENT_MAGIC else compressedSegmentIdentity(segmentIndex)
+        return ByteBuffer.allocate(identity.size + opaqueIdBytes.size + Long.SIZE_BYTES + COMMIT_DIGEST_BYTES)
+            .put(identity)
+            .put(opaqueIdBytes)
+            .putLong(sequence)
+            .put(commitDigest)
+            .array()
+    }
 
     private fun encryptDocument(
         plaintext: ByteArray,
@@ -1065,6 +1133,7 @@ class EncryptedExperimentStore internal constructor(
     private fun forgetCommitLogLayout() {
         commitLogBytes = null
         writable = null
+        commitEncryptor = null
     }
 
     private fun legacyStorageExists(): Boolean =
@@ -1078,18 +1147,33 @@ class EncryptedExperimentStore internal constructor(
 
     private fun getOrCreateKey(): SecretKey = existingKey() ?: keyAccess.createKey().also { engineKey = it }
 
-    private fun validateSegmentHeader(input: DataInputStream, expectedIndex: Int) {
-        val header = ByteArray(SEGMENT_HEADER.size).also(input::readFully)
-        require(header.contentEquals(SEGMENT_HEADER)) { "Unsupported commit segment format" }
+    private fun readSegmentHeader(input: DataInputStream, expectedIndex: Int): SegmentHeader {
+        val magic = ByteArray(LEGACY_SEGMENT_MAGIC.size).also(input::readFully)
         require(input.readInt() == expectedIndex) { "Commit segment index mismatch" }
+        return when {
+            magic.contentEquals(LEGACY_SEGMENT_MAGIC) -> SegmentHeader(null)
+            magic.contentEquals(COMPRESSED_SEGMENT_MAGIC) -> SegmentHeader(
+                compressedSegmentIdentity(expectedIndex) +
+                    ByteArray(IV_BYTES + SEGMENT_KEY_BYTES + GCM_TAG_BYTES).also(input::readFully),
+            )
+            else -> error("Unsupported commit segment format")
+        }
     }
 
-    private fun validateSegmentHeader(bytes: ByteArray, expectedIndex: Int) {
-        require(bytes.size >= SEGMENT_HEADER_BYTES) { "Commit segment candidate is truncated" }
-        val buffer = ByteBuffer.wrap(bytes)
-        val header = ByteArray(SEGMENT_HEADER.size).also(buffer::get)
-        require(header.contentEquals(SEGMENT_HEADER)) { "Unsupported commit segment format" }
-        require(buffer.int == expectedIndex) { "Commit segment index mismatch" }
+    private fun compressedSegmentIdentity(index: Int): ByteArray =
+        segmentIdentity(COMPRESSED_SEGMENT_MAGIC, index)
+
+    private fun segmentIdentity(magic: ByteArray, index: Int): ByteArray =
+        ByteBuffer.allocate(SEGMENT_IDENTITY_BYTES).put(magic).putInt(index).array()
+
+    private fun unwrapSegmentKey(wrappedKey: ByteArray, index: Int, key: SecretKey): SecretKey {
+        val bytes = decryptDocument(wrappedKey, key, compressedSegmentIdentity(index), SEGMENT_KEY_BYTES)
+        try {
+            require(bytes.size == SEGMENT_KEY_BYTES) { "Invalid segment data key length" }
+            return SecretKeySpec(bytes, "AES")
+        } finally {
+            bytes.fill(0)
+        }
     }
 
     private fun DataInputStream.skipFully(bytes: Int) {
@@ -1114,8 +1198,16 @@ class EncryptedExperimentStore internal constructor(
     }
 
     private data class Segment(val index: Int, val file: File)
+    private data class SegmentHeader(val wrappedKey: ByteArray?) {
+        val size: Long = wrappedKey?.size?.toLong() ?: SEGMENT_IDENTITY_BYTES.toLong()
+        val maximumCiphertextBytes: Int = GCM_TAG_BYTES + if (wrappedKey == null) {
+            CompressedCommitPayload.MAXIMUM_JSON_BYTES
+        } else {
+            CompressedCommitPayload.MAXIMUM_PAYLOAD_BYTES
+        }
+    }
     private data class CapturedSegment(val segment: Segment, val length: Long)
-    private data class WritableSegment(val segment: Segment, val bytes: Long)
+    private data class WritableSegment(val segment: Segment, val bytes: Long, val dataKey: SecretKey)
     private data class PendingConsumer(val sequence: Long, val digest: String)
     private data class SegmentSummary(
         val segment: Segment,
@@ -1151,9 +1243,11 @@ class EncryptedExperimentStore internal constructor(
         const val COMMIT_DIGEST_BYTES = 32
         const val MAXIMUM_SNAPSHOT_BYTES = 4 * 1024 * 1024
         const val MAXIMUM_PENDING_BYTES = 8 * 1024 * 1024
-        const val MAXIMUM_COMMIT_BYTES = 32 * 1024 * 1024
         const val MINIMUM_COMMIT_CIPHERTEXT_BYTES = GCM_TAG_BYTES + 2
-        const val MAXIMUM_COMMIT_CIPHERTEXT_BYTES = MAXIMUM_COMMIT_BYTES + GCM_TAG_BYTES
+        const val SEGMENT_KEY_BYTES = 32
+        const val SEGMENT_IDENTITY_BYTES = 8 + Int.SIZE_BYTES
+        const val COMPRESSED_SEGMENT_HEADER_BYTES =
+            SEGMENT_IDENTITY_BYTES.toLong() + IV_BYTES + SEGMENT_KEY_BYTES + GCM_TAG_BYTES
         const val MAXIMUM_SEGMENT_BYTES = 64L * 1024 * 1024
         const val SNAPSHOT_RESERVE_BYTES = 4L * 1024 * 1024
         const val SCAN_BUFFER_BYTES = 256 * 1024
@@ -1162,11 +1256,12 @@ class EncryptedExperimentStore internal constructor(
         const val MAXIMUM_LOCAL_BYTES = 8L shl 30
         val RUNTIME_HEADER = "PTCRUN03".toByteArray(Charsets.US_ASCII)
         val PENDING_HEADER = "PTCPND03".toByteArray(Charsets.US_ASCII)
-        val SEGMENT_HEADER = "PTCENG03".toByteArray(Charsets.US_ASCII)
+        val LEGACY_SEGMENT_MAGIC = "PTCENG03".toByteArray(Charsets.US_ASCII)
+        val COMPRESSED_SEGMENT_MAGIC = "PTCENG04".toByteArray(Charsets.US_ASCII)
+        val RANDOM = SecureRandom()
         val SEGMENT_PATTERN = Regex("commits-([0-9]{8})\\.ptcs")
         val SEGMENT_PENDING_PATTERN = Regex("\\.commits-([0-9]{8})\\.ptcs\\.pending")
         val SEGMENT_REPLACEMENT_PATTERN = Regex("\\.commits-([0-9]{8})\\.ptcs\\.replacement")
-        val SEGMENT_HEADER_BYTES = SEGMENT_HEADER.size + Int.SIZE_BYTES
         val FRAME_FIXED_BYTES = Long.SIZE_BYTES + Int.SIZE_BYTES + IV_BYTES + COMMIT_DIGEST_BYTES
 
         fun appendFrameDurably(file: File, frame: ByteArray) {

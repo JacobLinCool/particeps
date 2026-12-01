@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple
 
 import ijson
 from ijson.common import JSONError, ObjectBuilder
@@ -16,6 +17,15 @@ from .jcs import canonicalize
 from .limits import JSON_INTEGER_MAX_DIGITS, JSON_MAX_DEPTH, JSON_STRING_TOKEN_MAX_BYTES
 
 
+class CanonicalJsonEvent(NamedTuple):
+    """A JSON token with byte offsets in the canonical encoding."""
+
+    kind: str
+    value: Any
+    start: int
+    end: int
+
+
 class CanonicalJsonEvents:
     """Yield parser events and prove that the source bytes are exact integral JCS."""
 
@@ -23,19 +33,39 @@ class CanonicalJsonEvents:
         self.path = path
         self.expected_sha256 = expected_sha256
         self.expected_bytes = expected_bytes
+        self._encoder: _CanonicalEncoder | None = None
 
-    def __iter__(self) -> Iterator[tuple[str, str, Any]]:
+    @contextmanager
+    def capture_object(self, first: CanonicalJsonEvent) -> Iterator[bytearray]:
+        """Retain the bytes emitted for the object the caller is about to consume."""
+        encoder = self._encoder
+        if encoder is None or encoder.capture is not None or first.kind != "start_map" or encoder.count != first.end:
+            raise ValidationError("cannot capture JSON outside the current object")
+        # The iterator has already emitted the opening brace, after any parent separator.
+        payload = bytearray(b"{")
+        encoder.capture = payload
+        try:
+            yield payload
+        finally:
+            encoder.capture = None
+
+    def __iter__(self) -> Iterator[CanonicalJsonEvent]:
+        if self._encoder is not None:
+            raise ValidationError("canonical JSON stream is already being read")
         encoder = _CanonicalEncoder()
+        self._encoder = encoder
         try:
             with self.path.open("rb") as source:
                 reader = _BoundedJsonReader(source)
-                for prefix, event, value in ijson.parse(reader, use_float=False):
-                    encoder.feed(event, value)
-                    yield prefix, event, value
+                for event, value in ijson.basic_parse(reader, use_float=False):
+                    start = encoder.feed(event, value)
+                    yield CanonicalJsonEvent(event, value, start, encoder.count)
         except ValidationError:
             raise
         except (JSONError, UnicodeError, ValueError, OverflowError) as error:
             raise ValidationError("malformed JSON") from error
+        finally:
+            self._encoder = None
         canonical_digest, canonical_count = encoder.finish()
         if reader.count != self.expected_bytes or reader.digest.hexdigest() != self.expected_sha256:
             raise ValidationError("plaintext changed while it was being parsed")
@@ -51,15 +81,20 @@ class BoundedObjectBuilder:
 
     def __init__(self, maximum_bytes: int):
         self.builder = ObjectBuilder()
-        self.encoder = _CanonicalEncoder(maximum_bytes=maximum_bytes)
+        self.maximum_bytes = maximum_bytes
+        self.start: int | None = None
         self.depth = 0
         self.complete = False
 
-    def feed(self, event: str, value: Any) -> None:
+    def feed(self, token: CanonicalJsonEvent) -> None:
         if self.complete:
             raise ValidationError("JSON subtree has trailing values")
-        self.encoder.feed(event, value)
-        self.builder.event(event, value)
+        if self.start is None:
+            self.start = token.start
+        if token.end - self.start > self.maximum_bytes:
+            raise ValidationError("JSON subtree exceeds its protocol bound")
+        event = token.kind
+        self.builder.event(event, token.value)
         if event in {"start_map", "start_array"}:
             self.depth += 1
         elif event in {"end_map", "end_array"}:
@@ -73,7 +108,6 @@ class BoundedObjectBuilder:
     def value(self) -> Any:
         if not self.complete:
             raise ValidationError("JSON subtree is incomplete")
-        self.encoder.finish()
         return self.builder.value
 
 
@@ -128,19 +162,23 @@ class _BoundedJsonReader:
 
 
 class _CanonicalEncoder:
-    def __init__(self, *, maximum_bytes: int | None = None):
+    def __init__(self):
         self.digest = hashlib.sha256()
         self.count = 0
-        self.maximum_bytes = maximum_bytes
         self.stack: list[dict[str, Any]] = []
         self.root_seen = False
+        self.capture: bytearray | None = None
+        self.keys: dict[str, tuple[bytes, bytes]] = {}
 
-    def feed(self, event: str, value: Any) -> None:
+    def feed(self, event: str, value: Any) -> int:
+        start = self.count
         if event == "map_key":
             self._map_key(value)
-            return
+            return start
         if event in {"start_map", "start_array"}:
             self._before_value()
+            # A separator between siblings belongs to their parent, outside either subtree.
+            start = self.count
             self._write(b"{" if event == "start_map" else b"[")
             self.stack.append(
                 {
@@ -152,7 +190,7 @@ class _CanonicalEncoder:
             )
             if len(self.stack) > JSON_MAX_DEPTH:
                 raise ValidationError("JSON nesting exceeds the protocol bound")
-            return
+            return start
         if event in {"end_map", "end_array"}:
             expected = "map" if event == "end_map" else "array"
             if not self.stack or self.stack[-1]["kind"] != expected:
@@ -161,13 +199,15 @@ class _CanonicalEncoder:
             if context["awaiting"]:
                 raise ValidationError("JSON object member has no value")
             self._write(b"}" if event == "end_map" else b"]")
-            return
+            return start
         if event not in {"null", "boolean", "integer", "number", "string"}:
             raise ValidationError(f"unsupported JSON token: {event}")
         if event == "number" and (isinstance(value, Decimal) or not isinstance(value, int)):
             raise ValidationError("floating-point JSON numbers are forbidden")
         self._before_value()
+        start = self.count
         self._write(canonicalize(value))
+        return start
 
     def finish(self):
         if self.stack or not self.root_seen:
@@ -198,12 +238,17 @@ class _CanonicalEncoder:
         context = self.stack[-1]
         if context["awaiting"]:
             raise ValidationError("JSON object member has no value")
-        encoded_key = value.encode("utf-16-be", errors="strict")
+        cached = self.keys.get(value)
+        if cached is None:
+            cached = value.encode("utf-16-be", errors="strict"), canonicalize(value)
+            if len(value) <= 128 and len(self.keys) < 512:
+                self.keys[value] = cached
+        encoded_key, quoted_key = cached
         if context["last_key"] is not None and encoded_key <= context["last_key"]:
             raise ValidationError("JSON object members are duplicate or not JCS-sorted")
         if context["count"]:
             self._write(b",")
-        self._write(canonicalize(value))
+        self._write(quoted_key)
         self._write(b":")
         context["count"] += 1
         context["awaiting"] = True
@@ -212,5 +257,5 @@ class _CanonicalEncoder:
     def _write(self, data: bytes) -> None:
         self.digest.update(data)
         self.count += len(data)
-        if self.maximum_bytes is not None and self.count > self.maximum_bytes:
-            raise ValidationError("JSON subtree exceeds its protocol bound")
+        if self.capture is not None:
+            self.capture.extend(data)

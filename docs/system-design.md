@@ -375,8 +375,16 @@ identities, local times, predicate literals, the study zone, and each study-loca
 for the current study start. `CommitDerivationGuardTest` runs a multi-commit study and checks every
 commit, pending input, checkpoint, and successor against a plain re-derivation of the same bytes.
 
-A commit never crosses a segment. A torn uncommitted final tail is truncated; corruption anywhere
-else makes open/read/export fail closed. Export, upload, and eviction boundaries align to complete commits.
+A commit never crosses a segment. New segments (`PTCENG04`) have an independent random AES-256-GCM
+data key wrapped by the study's Android Keystore key before the first append. Each commit is
+compressed independently with zlib before encryption, with its decoded size bounded to 32 MiB.
+The segment identity, sequence and commit digest are bound to the frame. The same segment key
+can serve many durable commits without invoking Keystore for every one. A running study can have
+earlier `PTCENG03` segments containing directly Keystore-encrypted commits. A writer opens a new
+segment when it reaches the first compressed-format append in such a study. Recovery truncates a
+torn uncommitted final frame and can retire a partial header witness at the tail if its segment
+was never published. Corruption in the retained history fails closed. Export, upload, and
+eviction boundaries align to complete commits.
 Exception reconciliation and cold recovery sync each authenticated segment before accepting its
 frames or publishing a newer snapshot: complete readable bytes may still be only kernel-visible
 after a failed append or process death. Ordinary live read snapshots do not sync. The bounded model
@@ -430,9 +438,9 @@ most once per integer percentage point. Completion is reported only after valida
 snapshot boundary; this is scan completion, not application readiness. Participant UI receives only
 the percentage and neutral startup stages, plus elapsed waiting time. Runtime restoration and
 platform scheduling still finish before the initialized application graph is published. The scan
-checks cancellation between frames and owns one reusable Cipher, reinitialized with every frame's
-key, IV and associated data before authenticating it. Storage format, retained-history validation
-and fail-closed recovery remain unchanged; cold-start work still grows with retained history.
+checks cancellation between frames. Its reusable per-provider Cipher is reinitialized with each
+frame's key, IV and associated data before authentication. Cold-start work still grows with
+retained history because it verifies every retained commit and derives collection history.
 
 Old event-segment/metadata layouts are detected and rejected. The app uses its existing generic
 recovery/reset surface and never deletes or uploads them automatically.
@@ -797,8 +805,9 @@ diagnostics for development, never packet/destination/DNS or collected payload v
 ## Export, upload, receiver, and analysis
 
 `core:export` captures one `RuntimeDocument` boundary and streams only complete retained commits to
-canonical JSON, encrypts with a fresh AES-256-GCM content key/nonce, and wraps the key with fixed
-RFC 9180 HPKE. The decrypted document repeats configuration/signature/registry digest and full
+canonical JSON. `PTCEXP02` compresses chunks of at most 256 KiB, encrypts each with AES-256-GCM,
+authenticates chunk order and completion, and wraps the bundle key with RFC 9180 HPKE. The decrypted
+document repeats configuration/signature/registry digest and full
 commit data. Its verifier publishes nothing before all framing, AEAD, JCS, signature, registry,
 chain, observation, mutation, checkpoint, epoch, and range checks pass.
 

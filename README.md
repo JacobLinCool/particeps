@@ -80,8 +80,8 @@ protocol/export code. The
 
 Studies collect from people's personal phones, so the platform is built to support a defensible ethics submission and honest commitments to participants.
 
-- **Encrypted, authenticated commits on the device.** Each study uses a non-exportable Android
-  Keystore AES-256-GCM key. Complete append-only `EngineCommit` frames bind source observations,
+- **Encrypted, authenticated commits on the device.** A non-exportable Android Keystore key wraps
+  the data keys of compressed commit segments. Complete append-only `EngineCommit` frames bind source observations,
   events, reducer state, timers/actions/resources, condition epochs, and successor projection.
   Encrypted snapshots are recovery caches; the authenticated commit chain is the incremental truth.
 - **Signed, tamper-evident studies.** A configuration is Ed25519-signed and strictly validated: RFC 8785 bytes, exact schema, known collectors, Android platform, validity window, and minimum client build. Verification failures are fail-closed — an unverifiable configuration collects nothing. A signature proves the configuration is unchanged since it was signed; it does not prove who wrote it unless the build pins that signer, and the consent screen states which of the two applies.

@@ -32,8 +32,11 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.util.Base64
+import java.util.Random
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
@@ -86,6 +89,80 @@ class EncryptedExperimentStoreTest {
         val commits = mutableListOf<EngineCommit>()
         reopened.readCommits(1, 1, commits::add)
         assertEquals(listOf(commit), commits)
+    }
+
+    @Test
+    fun ongoingStudyReadsReleasedSegmentsAndAppendsOnlyCompressedSegments() = runBlocking {
+        val initial = initialRuntime()
+        store.initialize(initial)
+        val (previous, oldRuntime) = payloadCommit(initial, 64 * 1024)
+        val (next, expected) = payloadCommit(oldRuntime, 64 * 1024)
+        val oldSegment = writeReleasedSegment(previous)
+        val oldBytes = oldSegment.readBytes()
+        val seen = mutableListOf<EngineCommit>()
+
+        val upgraded = newStore()
+        assertEquals(oldRuntime, upgraded.loadRuntime(seen::add))
+        assertEquals(listOf(previous), seen)
+        upgraded.appendCommit(next, expected)
+
+        val segments = commitSegments()
+        assertEquals(2, segments.size)
+        assertArrayEquals(oldBytes, segments.first().readBytes())
+        assertEquals("PTCENG04", segments.last().inputStream().use { String(it.readNBytes(8), Charsets.US_ASCII) })
+        assertTrue(segments.last().length() * 4 < oldSegment.length())
+        val reopened = newStore()
+        assertEquals(expected, reopened.loadRuntime())
+        val read = mutableListOf<EngineCommit>()
+        reopened.readCommits(1, 2, read::add)
+        assertEquals(listOf(previous, next), read)
+
+        RandomAccessFile(segments.last(), "rw").use { file ->
+            file.seek(SEGMENT_IDENTITY_BYTES)
+            val data = file.readUnsignedByte()
+            file.seek(SEGMENT_IDENTITY_BYTES)
+            file.writeByte(data xor 1)
+        }
+        val failure = assertThrows(StudyStoreRecoveryException::class.java) {
+            runBlocking { newStore().loadRuntime() }
+        }
+        assertEquals(StudyStoreRecoveryFailure.COMMIT_LOG_INVALID, failure.failure)
+    }
+
+    @Test
+    fun interruptedReleasedSegmentHeaderDoesNotBecomeAnEmptyInteriorSegment() = runBlocking {
+        val initial = initialRuntime()
+        store.initialize(initial)
+        writeReleasedSegment()
+        val upgraded = newStore()
+        assertEquals(initial, upgraded.loadRuntime())
+        val (commit, successor) = payloadCommit(initial, 1_024)
+        upgraded.appendCommit(commit, successor)
+        assertEquals(1, commitSegments().size)
+        assertEquals(successor, newStore().loadRuntime())
+    }
+
+    @Test
+    fun interruptedFirstWriteOfFinalSegmentHeaderCanBeRetiredBeforeAppend() = runBlocking {
+        val initial = initialRuntime()
+        store.initialize(initial)
+        val (commit, successor) = lifecycleCommit(initial, ExperimentState.CONFIG_VERIFIED)
+        store.appendCommit(commit, successor)
+        val segment = commitSegments().single()
+        val witness = segment.resolveSibling(".commits-00000002.ptcs.pending")
+        val header = ByteBuffer.allocate(SEGMENT_HEADER_BYTES.toInt())
+            .put("PTCENG04".toByteArray(Charsets.US_ASCII)).putInt(2).array()
+        for (length in listOf(0, 5, header.size - 1)) {
+            appendDurably(witness, header.copyOf(length))
+            assertEquals(successor, newStore().loadRuntime())
+            assertFalse(witness.exists())
+        }
+        appendDurably(witness, "garbled".toByteArray())
+        val failure = assertThrows(StudyStoreRecoveryException::class.java) {
+            runBlocking { newStore().loadRuntime() }
+        }
+        assertEquals(StudyStoreRecoveryFailure.COMMIT_LOG_INVALID, failure.failure)
+        assertTrue(witness.exists())
     }
 
     @Test
@@ -870,16 +947,18 @@ class EncryptedExperimentStoreTest {
     }
 
     @Test
-    fun quotaDecisionsMatchAFreshDirectoryScanAtTheExactBoundary() = runBlocking {
+    fun quotaDecisionsMatchAFreshDirectoryScanAtTheCompressedBoundary() = runBlocking {
         store = EncryptedExperimentStore(context, experimentId, MINIMUM_QUOTA_BYTES)
         var current = initialRuntime()
         store.initialize(current)
         val budget = MINIMUM_QUOTA_BYTES - SNAPSHOT_RESERVE_BYTES
+        val highEntropy = Base64.getEncoder().encodeToString(ByteArray(LARGE_PAYLOAD_BYTES).also(Random(12)::nextBytes))
 
         // Each decision is compared with what a fresh directory scan admits at that moment.
         suspend fun attempt(payloadBytes: Int): Boolean {
-            val (commit, successor) = payloadCommit(current, payloadBytes)
-            val fits = freshScanBytes() + frameBytes(commit) <= budget
+            val (commit, successor) = payloadCommit(current, highEntropy.take(payloadBytes))
+            val overhead = if (commitSegments().isEmpty()) SEGMENT_HEADER_BYTES else 0L
+            val fits = freshScanBytes() + frameBytes(commit) + overhead <= budget
             if (fits) {
                 store.appendCommit(commit, successor)
                 current = successor
@@ -896,14 +975,21 @@ class EncryptedExperimentStoreTest {
         var admitted = 0
         while (attempt(LARGE_PAYLOAD_BYTES)) admitted++
         assertTrue(admitted > 0)
-        // A frame one byte over what remains is refused; the frame that fills it exactly is admitted.
+        // Find a smaller candidate that fits the bytes left by the first large refusal, if any.
+        // Keep the accepted and refused bounds based on actual encoded sizes.
         val remaining = budget - freshScanBytes()
-        val exactPayload = (1 + remaining - frameBytes(payloadCommit(current, 1).first)).toInt()
-        assertTrue("remaining $remaining", exactPayload >= 1)
-        assertEquals(remaining, frameBytes(payloadCommit(current, exactPayload).first))
-        assertFalse(attempt(exactPayload + 1))
-        assertTrue(attempt(exactPayload))
-        attempt(1)
+        var accepted = 0
+        var rejected = LARGE_PAYLOAD_BYTES
+        while (rejected - accepted > 1) {
+            val middle = (accepted + rejected) / 2
+            if (frameBytes(payloadCommit(current, highEntropy.take(middle)).first) <= remaining) {
+                accepted = middle
+            } else {
+                rejected = middle
+            }
+        }
+        assertFalse(attempt(rejected))
+        if (accepted > 0) assertTrue(attempt(accepted))
         Unit
     }
 
@@ -1007,7 +1093,7 @@ class EncryptedExperimentStoreTest {
         segments.drop(2).forEach { segment ->
             val index = segment.name.removePrefix("commits-").removeSuffix(".ptcs").toInt() - 1
             RandomAccessFile(segment, "rw").use { file ->
-                file.seek(SEGMENT_HEADER_BYTES - Int.SIZE_BYTES)
+                file.seek(SEGMENT_IDENTITY_BYTES - Int.SIZE_BYTES)
                 file.writeInt(index)
                 file.fd.sync()
             }
@@ -1287,19 +1373,42 @@ class EncryptedExperimentStoreTest {
         .resolve("${opaqueId()}.pending3.ptc")
 
     private fun frameBytes(commit: EngineCommit): Long =
-        FRAME_OVERHEAD_BYTES + EngineDataJsonCodec.encodeCommit(commit).size
+        FRAME_OVERHEAD_BYTES + CompressedCommitPayload.encode(EngineDataJsonCodec.encodeCommit(commit)).size
 
     private fun payloadCommit(current: RuntimeDocument, payloadBytes: Int): Pair<EngineCommit, RuntimeDocument> =
+        payloadCommit(current, "x".repeat(payloadBytes))
+
+    private fun payloadCommit(current: RuntimeDocument, payload: String): Pair<EngineCommit, RuntimeDocument> =
         lifecycleCommit(
             current, current.state, inputKind = EngineInputKind.SOURCE_OBSERVATION,
             mutations = listOf(
                 RuntimeMutation(
                     RuntimeComponentKey(RuntimeComponentKind.RESOURCE, "payload"),
                     RuntimeMutationOperation.UPSERT,
-                    "x".repeat(payloadBytes),
+                    payload,
                 ),
             ),
         )
+
+    private fun writeReleasedSegment(commit: EngineCommit? = null): File {
+        val segment = snapshotFile().resolveSibling("${opaqueId()}.commits3").resolve("commits-00000001.ptcs")
+        check(segment.parentFile!!.mkdirs())
+        val magic = "PTCENG03".toByteArray(Charsets.US_ASCII)
+        appendDurably(segment, ByteBuffer.allocate(SEGMENT_IDENTITY_BYTES.toInt()).put(magic).putInt(1).array())
+        if (commit == null) return segment
+        val key = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            .getKey("$ENGINE_KEY_ALIAS_PREFIX${opaqueId()}", null) as SecretKey
+        val digest = commit.commitSha256.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val sequence = ByteBuffer.allocate(Long.SIZE_BYTES).putLong(commit.commitSequence).array()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, key)
+            updateAAD(magic + opaqueId().toByteArray(Charsets.US_ASCII) + sequence + digest)
+        }
+        val ciphertext = cipher.doFinal(EngineDataJsonCodec.encodeCommit(commit))
+        val size = ByteBuffer.allocate(Int.SIZE_BYTES).putInt(ciphertext.size).array()
+        appendDurably(segment, sequence + size + cipher.iv + ciphertext + digest)
+        return segment
+    }
 
     private fun lifecycleCommit(
         current: RuntimeDocument,
@@ -1437,12 +1546,13 @@ class EncryptedExperimentStoreTest {
         const val MINIMUM_QUOTA_BYTES = 8L shl 20
         const val SNAPSHOT_RESERVE_BYTES = 4L shl 20
         const val LARGE_PAYLOAD_BYTES = 256 * 1024
-        const val SMALL_SEGMENT_BYTES = 2_048L
+        const val SMALL_SEGMENT_BYTES = 1_150L
         const val SEGMENTED_COMMITS = 16
         const val STEADY_APPENDS = 32
         const val FRAME_OVERHEAD_BYTES = 8L + 4L + 12L + 32L + 16L
-        const val FIRST_CIPHERTEXT_OFFSET = 12L + 8L + 4L + 12L
-        const val SEGMENT_HEADER_BYTES = 12L
+        const val SEGMENT_IDENTITY_BYTES = 12L
+        const val SEGMENT_HEADER_BYTES = SEGMENT_IDENTITY_BYTES + 12L + 32L + 16L
+        const val FIRST_CIPHERTEXT_OFFSET = SEGMENT_HEADER_BYTES + 8L + 4L + 12L
         const val IV_BYTES = 12L
         const val COMMIT_DIGEST_BYTES = 32L
         const val STREAMING_RANGE_COMMITS = 256
