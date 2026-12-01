@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
 import {
-  GLANCE,
+  ANDROID_APK_URL, GLANCE,
   STUDY_CONFIGURATION_PATH, STUDY_GUIDE_PATH
 } from '$lib/participant/content';
 import { en, zhTW } from '$lib/participant/copy';
@@ -9,6 +9,12 @@ import { decodeEnvelope } from '$lib/particeps/envelope';
 import { fingerprint, verify } from '$lib/particeps/crypto';
 
 describe('participant page structure', () => {
+  it('links to the published RC23 APK', () => {
+    expect(ANDROID_APK_URL).toBe(
+      'https://github.com/JacobLinCool/particeps/releases/download/v1.0.0-rc.23/particeps-v1.0.0-rc.23.apk'
+    );
+  });
+
   it('links only to the retained overview sections', () => {
     expect(GLANCE.map(({ href }) => href)).toEqual(['#collect', '#where']);
     expect('fingerprint' in en).toBe(false);
