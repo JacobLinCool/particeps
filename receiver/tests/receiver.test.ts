@@ -94,6 +94,28 @@ describe("Particeps Protocol v1 ciphertext receiver", () => {
     expect(bucket.record(BUNDLE_ID)?.object.customMetadata?.event_count).toBe("0");
   });
 
+  it("streams the compressed framed envelope under the existing upload contract", async () => {
+    const bucket = new FakeR2Bucket();
+    const fixture = await requestFixture({ body: makeBundle("PTCEXP02") });
+
+    const response = await handleRequest(fixture.request, environment(bucket), DEPENDENCIES);
+
+    expect(response.status).toBe(201);
+    expect(await response.text()).toBe(canonicalReceipt(fixture));
+    expect(bucket.lastPutBody).toEqual(fixture.body);
+  });
+
+  it("rejects a compressed envelope without room for a data frame and a final frame", async () => {
+    const bucket = new FakeR2Bucket();
+    const body = makeBundle("PTCEXP02").slice(0, 150 + RESEARCHER_KEY_ID.length + 48);
+    const fixture = await requestFixture({ body });
+
+    const response = await handleRequest(fixture.request, environment(bucket), DEPENDENCIES);
+
+    expect(response.status).toBe(400);
+    expect(bucket.record(BUNDLE_ID)).toBeUndefined();
+  });
+
   it("returns the identical receipt for a fully verified exact replay without overwriting", async () => {
     const bucket = new FakeR2Bucket();
     const first = await requestFixture();
@@ -450,11 +472,11 @@ async function requestFixture(options: FixtureOptions = {}): Promise<RequestFixt
   };
 }
 
-function makeBundle(): Uint8Array {
+function makeBundle(magic: "PTCEXP01" | "PTCEXP02" = "PTCEXP01"): Uint8Array {
   const keyId = new TextEncoder().encode(RESEARCHER_KEY_ID);
   const body = new Uint8Array(256);
   for (let index = 0; index < body.length; index += 1) body[index] = index & 0xff;
-  body.set(new TextEncoder().encode("PTCEXP01"), 0);
+  body.set(new TextEncoder().encode(magic), 0);
   writeUuid(body, 8, BUNDLE_ID);
   writeHex(body, 24, CONFIGURATION_SHA256);
   body[56] = 0;

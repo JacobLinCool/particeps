@@ -14,7 +14,7 @@ abstract: >-
   Particeps is a local-first, participant-first Android platform for research
   data collection. Study content is fixed by an Ed25519-signed configuration
   that can only select collectors already compiled into the application. Events
-  are encrypted on device with a non-exportable Android Keystore key. Data reaches
+  are encrypted on device with keys protected by the Android Keystore. Data reaches
   the research team as a bundle encrypted to the researcher's HPKE public key,
   either through a participant-initiated export or, when the signed
   configuration declares an endpoint and the consent screen discloses it,
@@ -33,5 +33,5 @@ license: MIT
 # (v1.0.0-rc.1 through v1.0.0-rc.3) carry the pre-rename identity, a different applicationId, and
 # different file formats; they are unsupported and are not versions of this software. Keep both
 # fields in step with the tag at every release.
-version: 1.0.0-rc.19
-date-released: "2026-10-27"
+version: 1.0.0-rc.23
+date-released: "2026-12-02"

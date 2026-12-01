@@ -119,7 +119,7 @@ class ResearchExportTest {
 
         val encrypted = destination.toByteArray()
         val frame = ByteBuffer.wrap(encrypted)
-        assertEquals("PTCEXP01", ByteArray(8).also(frame::get).toString(Charsets.US_ASCII))
+        assertEquals("PTCEXP02", ByteArray(8).also(frame::get).toString(Charsets.US_ASCII))
         val plaintext = ResearchExport.decrypt(encrypted, fixture.hpke.privateKey, fixture.configuration)
         val root = JsonParser.parseString(plaintext.toString(Charsets.UTF_8)).asJsonObject
         val experiment = root.getAsJsonObject("experiment")

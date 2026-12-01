@@ -30,6 +30,7 @@ import java.security.SecureRandom
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.Dispatchers
@@ -175,7 +176,7 @@ object ResearchExport {
         }
         coroutineContext.ensureActive()
         progress.report(ExportStage.ENCRYPTING, 0, selection.commitCount, force = true)
-        val context = contextInfo(
+        val context = COMPRESSED_MAGIC + contextInfo(
             snapshot.bundleId,
             snapshot.verifiedConfiguration.configurationSha256,
             configuration.export.researcherKeyId,
@@ -188,7 +189,7 @@ object ResearchExport {
         val digesting = DigestingOutputStream(destination)
         digesting.write(
             ByteBuffer.allocate(FIXED_HEADER_BYTES + keyId.size + WRAPPED_KEY_BYTES)
-                .put(MAGIC)
+                .put(COMPRESSED_MAGIC)
                 .putUuid(snapshot.bundleId)
                 .put(snapshot.verifiedConfiguration.configurationSha256.hexBytes())
                 .putShort(keyId.size.toShort())
@@ -197,12 +198,14 @@ object ResearchExport {
                 .put(wrappedKey)
                 .array(),
         )
-        val eventCount = CanonicalJsonWriter(StreamingAesGcmOutputStream(digesting, contentKey, nonce, context)).use { writer ->
-            val count = writeSnapshot(writer, snapshot, store, selection, progress)
-            coroutineContext.ensureActive()
-            progress.report(ExportStage.FINALIZING, selection.commitCount, selection.commitCount, force = true)
-            coroutineContext.ensureActive()
-            count
+        val eventCount = CompressedExportFrames.encrypt(digesting, contentKey, nonce, context) { frames ->
+            CanonicalJsonWriter(frames).use { writer ->
+                val count = writeSnapshot(writer, snapshot, store, selection, progress)
+                coroutineContext.ensureActive()
+                progress.report(ExportStage.FINALIZING, selection.commitCount, selection.commitCount, force = true)
+                coroutineContext.ensureActive()
+                count
+            }
         }
         coroutineContext.ensureActive()
         ExportReceipt(
@@ -236,8 +239,9 @@ object ResearchExport {
         val fixed = input.readNBytes(FIXED_HEADER_BYTES)
         require(fixed.size == FIXED_HEADER_BYTES) { "Truncated export" }
         val header = ByteBuffer.wrap(fixed)
-        val magic = ByteArray(MAGIC.size).also(header::get)
-        require(magic.contentEquals(MAGIC)) { "Unsupported export format" }
+        val magic = ByteArray(COMPRESSED_MAGIC.size).also(header::get)
+        val compressed = magic.contentEquals(COMPRESSED_MAGIC)
+        require(compressed || magic.contentEquals(LEGACY_MAGIC)) { "Unsupported export format" }
         val bundleId = header.getUuid()
         val configurationDigest = ByteArray(SHA256_BYTES).also(header::get).toHex()
         val keyIdLength = header.short.toInt() and 0xffff
@@ -252,11 +256,28 @@ object ResearchExport {
         val authenticatedHeader = AuthenticatedBundleHeader(bundleId, configurationDigest, keyId)
         val wrappedKey = input.readNBytes(WRAPPED_KEY_BYTES)
         require(wrappedKey.size == WRAPPED_KEY_BYTES) { "Truncated export" }
-        val context = contextInfo(bundleId, configurationDigest, keyId)
+        val bundleContext = contextInfo(bundleId, configurationDigest, keyId)
+        val context = if (compressed) COMPRESSED_MAGIC + bundleContext else bundleContext
         val contentKey = HpkeCrypto.decrypt(privateKey, wrappedKey, context)
         require(contentKey.size == KEY_BITS / 8) { "Invalid unwrapped content key" }
+        val key = SecretKeySpec(contentKey, "AES")
+        if (compressed) {
+            CompressedExportFrames.decrypt(input, output, key, nonce, context)
+        } else {
+            decryptLegacy(input, output, key, nonce, context)
+        }
+        return authenticatedHeader
+    }
+
+    private fun decryptLegacy(
+        input: InputStream,
+        output: OutputStream,
+        key: SecretKey,
+        nonce: ByteArray,
+        context: ByteArray,
+    ) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {
-            init(Cipher.DECRYPT_MODE, SecretKeySpec(contentKey, "AES"), GCMParameterSpec(TAG_BITS, nonce))
+            init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, nonce))
             updateAAD(context)
         }
         val chunk = ByteArray(DECRYPT_CHUNK_BYTES)
@@ -269,7 +290,6 @@ object ResearchExport {
         }
         require(total > TAG_BYTES) { "Truncated export" }
         cipher.doFinal()?.let(output::write)
-        return authenticatedHeader
     }
 
     private suspend fun selectBoundary(
@@ -584,7 +604,8 @@ object ResearchExport {
         val lastCommitSha256: String?,
     )
 
-    private val MAGIC = "PTCEXP01".toByteArray(Charsets.US_ASCII)
+    private val LEGACY_MAGIC = "PTCEXP01".toByteArray(Charsets.US_ASCII)
+    private val COMPRESSED_MAGIC = "PTCEXP02".toByteArray(Charsets.US_ASCII)
     const val BUNDLE_FORMAT = "particeps-research-bundle-v1"
     private const val KEY_BITS = 256
     private const val NONCE_BYTES = 12

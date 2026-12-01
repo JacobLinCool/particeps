@@ -182,8 +182,7 @@ private fun decrypt(args: Arguments) {
     require(!Files.exists(output)) { "Refusing to overwrite ${output.toAbsolutePath()}" }
     val outputParent = requireNotNull(output.toAbsolutePath().parent) { "Output needs a parent directory" }
     require(Files.isDirectory(outputParent)) { "Output parent does not exist: $outputParent" }
-    // AEAD authenticates only at EOF, and the authenticated plaintext still has a closed-world
-    // schema to prove. Keep both phases in a private staging file; publish only their joint result.
+    // Keep decryption and schema verification in private staging until the full bundle is verified.
     val staging = Files.createTempFile(
         outputParent,
         ".particeps-decrypt",

@@ -6,11 +6,13 @@ These files are temporary plaintext and must stay in the private analysis worksp
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
 import tempfile
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -67,6 +69,7 @@ class CommitSpool(PrivateDatabase):
         self.registry = registry
         self.count = 0
         self.sealed = False
+        self._written_digest = hashlib.sha256()
         self.connection.execute(
             "CREATE TABLE commits (ordinal INTEGER PRIMARY KEY, payload BLOB NOT NULL)"
         )
@@ -77,6 +80,8 @@ class CommitSpool(PrivateDatabase):
         self.connection.execute(
             "INSERT INTO commits VALUES (?, ?)", (self.count, commit.canonical_bytes)
         )
+        self._written_digest.update(len(commit.canonical_bytes).to_bytes(8, "big"))
+        self._written_digest.update(commit.canonical_bytes)
         self.count += 1
 
     def seal(self) -> None:
@@ -85,6 +90,18 @@ class CommitSpool(PrivateDatabase):
         self.connection.commit()
         self.connection.close()
         self.connection = None
+        # Check the persisted bytes without decoding an already-verified commit a second time.
+        digest = hashlib.sha256()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as reader:
+            count = 0
+            for ordinal, payload in reader.execute("SELECT ordinal, payload FROM commits ORDER BY ordinal"):
+                if ordinal != count or not isinstance(payload, bytes):
+                    raise ValidationError("commit spool row changed")
+                digest.update(len(payload).to_bytes(8, "big"))
+                digest.update(payload)
+                count += 1
+        if count != self.count or digest.digest() != self._written_digest.digest():
+            raise ValidationError("commit spool bytes changed")
         self.sealed = True
 
     def __len__(self) -> int:

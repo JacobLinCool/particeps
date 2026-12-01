@@ -67,10 +67,12 @@ container must end after byte 64 of the signature.
 
 ## Encrypted bundle reader
 
-The browser reader is a bounded convenience reader; large-study analysis belongs in the offline
-Python pipeline. `bundle.ts` implements the `PTCEXP01` container, its HPKE layer, and the exact
-context bytes that bind both cryptographic layers as
-[`../protocol/v1/README.md`](../protocol/v1/README.md) specifies them.
+The browser reader is a bounded convenience reader. Large-study analysis belongs in the offline
+Python pipeline. `bundle.ts` opens both `PTCEXP02` framed exports and submitted `PTCEXP01` files
+using the context bytes specified in [`../protocol/v1/README.md`](../protocol/v1/README.md).
+For `PTCEXP02` it authenticates each frame before zlib decompression, requires the declared
+expanded length and the authenticated terminal frame, and applies its 32 MiB preview limit to
+both the container and the expanded document.
 
 The authenticated document uses exact root objects for producer, signature provenance, and
 experiment state. Every sequence, counter, wall time, and monotonic time is a canonical decimal

@@ -7,6 +7,24 @@ identity — the application ID, the file formats, or the signing certificate. D
 compatibility from the version number; each release below states what an existing installation
 must do.
 
+## v1.0.0-rc.23 — 2026-12-02
+
+- New on-device commit segments compress records before encryption. The Android Keystore protects
+  each segment's data key. Previously recorded segments remain readable, including in an active
+  study that begins writing compressed segments after the update.
+- Recovery can clear an unfinished header for a new tail segment that was never published. The
+  retained commit chain still undergoes integrity checks.
+- New manual exports and automatic uploads use `PTCEXP02`, which compresses and authenticates data
+  in bounded chunks. The Kotlin tools, Python analysis and web reader also open existing
+  `PTCEXP01` exports. Update the receiver to accept `PTCEXP02` before updating participants in a
+  study with automatic upload.
+- Python analysis 0.1.1 validates a bundle's commit chain during its first JSON pass and reuses
+  the canonical commit and event bytes. Cross-bundle replay retains its existing checks.
+
+**Updating from RC22:** install the signed APK over the existing app to keep its study settings and
+records. RC23 uses the same application ID and production signing certificate. Once RC23 has written
+a compressed segment, keep using RC23 or a newer reader for that installation's study data.
+
 ## v1.0.0-rc.22 — 2026-11-13
 
 The App can now report its own errors and step timings, separately from any study, when the

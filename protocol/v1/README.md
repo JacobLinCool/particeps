@@ -6,7 +6,7 @@ them is the specification.
 
 Protocol v1 is a destructive pre-1.0 replacement, and this document carries its second and final
 identity. `schema_version` stays the JSON number `1`. Every identity string is new: the signed
-configuration magic is `PTCCFG01`, the encrypted export magic is `PTCEXP01`, the bundle format is
+configuration magic is `PTCCFG01`, the first encrypted export magic was `PTCEXP01`, the bundle format is
 `particeps-research-bundle-v1`, the join scheme is `particeps://join/v1`, the upload media type is
 `application/vnd.particeps.research-bundle`, and the routing headers are `X-Particeps-*`.
 
@@ -51,7 +51,7 @@ interpreted as described by RFC 2119 and RFC 8174.
 - Every decoder is closed-world. An unknown member, enum, event source, schema version, event type,
   profile field, platform, key context, or framing byte fails the whole artifact.
 - Implementations MUST reject values before allocating from a claimed length. A complete
-  `PTCEXP01` upload body is limited to 33,554,432 bytes (32 MiB).
+  encrypted upload body is limited to 33,554,432 bytes (32 MiB).
 
 ## Signed configuration (`PTCCFG01`)
 
@@ -186,7 +186,10 @@ mismatch fails before signature verification. Staging is cleared on process star
 attempt, and after success or failure. There is no polling, refresh, replacement, background
 update, or assigned participant ID in the join URI.
 
-## Encrypted bundle (`PTCEXP01`)
+## Encrypted bundle (`PTCEXP02`, `PTCEXP01`)
+
+Writers emit `PTCEXP02`. Readers continue to open `PTCEXP01` files produced by running studies and
+previously submitted archives, with the format selected by the eight-byte magic.
 
 The only cryptographic suite is RFC 9180 base mode (`mode = 0x00`) with:
 
@@ -201,26 +204,23 @@ Each bundle creates an independent random 32-byte AES-256-GCM content key and a 
 public key. With the fixed suite, `enc` is 32 bytes and the sealed content-key ciphertext is 48
 bytes including its tag.
 
-The container is exactly; document ciphertext consumes the remainder of the file:
+The fixed header and HPKE section are common to both formats:
 
 ```text
 offset     size  value
-0          8     ASCII "PTCEXP01"
+0          8     ASCII "PTCEXP02" or "PTCEXP01"
 8          16    bundle_id UUID bytes
 24         32    configuration_sha256
 56         2     researcher_key_id_length (u16)
 58         12    AES-256-GCM content nonce
 70         K     researcher_key_id UTF-8
 70+K       80    HPKE wrapped content key: enc[32] || sealed_key[48]
-150+K      C     encrypted document and 16-byte GCM tag, to end of file
+150+K      C     encrypted body, through end of file
 ```
 
 `researcher_key_id_length` is in `3..64`; the decoded value matches
-`[a-z0-9][a-z0-9-]{2,63}`. `C` is greater than the 16-byte GCM tag. An automatic-upload container is
-at most 32 MiB. A manual export has no 32 MiB wire limit and is instead bounded by the signed local
-storage quota, so manual-export readers stream it. There is no ciphertext-length field: the file or
-HTTP body ends the container, and truncation or appended bytes fail authentication or JCS
-validation.
+`[a-z0-9][a-z0-9-]{2,63}`. An automatic-upload container is at most 32 MiB. Manual-export
+readers stream the body and enforce a deployment resource limit.
 
 ### Cryptographic context
 
@@ -230,16 +230,30 @@ The following exact JCS bytes bind both cryptographic layers (`bundle_id` is low
 context = UTF8({"bundle_format":"particeps-research-bundle-v1","bundle_id":"<bundle-id>","configuration_sha256":"<lowercase-hex>","researcher_key_id":"<key-id>"})
 ```
 
-The context is RFC 9180 `info` when sealing the content key; HPKE base-mode `aad` is empty. The
-context bytes are separately used as AES-256-GCM associated data for the document. A wrong bundle
-format, bundle ID, configuration digest, researcher key ID, HPKE suite, `enc`, sealed key, or
-content nonce fails authentication.
+HPKE base-mode `aad` is empty for both formats.
 
-The bundle format string is authenticated here, which is what makes the rename to Particeps a wire
-change rather than a spelling. The two magics are length-preserving, so every binary offset above
-is unchanged. `particeps-research-bundle-v1` is ten bytes longer than the name it replaces, so a
-bundle sealed under the retired context fails authentication rather than decoding into anything.
-Every deterministic vector and sealed fixture was regenerated rather than edited.
+### Framed body (`PTCEXP02`)
+
+`info = ASCII("PTCEXP02") || context`. Split the UTF-8 document into nonempty chunks of at most
+262,144 bytes (256 KiB). Compress each chunk as an independent RFC 1950 zlib stream with DEFLATE.
+For each chunk, write two `u32` values, uncompressed length followed by zlib length, then the
+AES-256-GCM ciphertext and its 16-byte tag. A data frame's zlib length is in `1..263168`.
+
+Number frames from zero. The frame nonce is the header's 12-byte base nonce with its last eight
+bytes XORed with the frame number encoded as `u64`. Frame associated data is
+`info || u64(frame number) || u32(uncompressed length) || u32(zlib length)`. The one terminal
+frame uses two zero lengths and the GCM tag over empty plaintext at the next frame number. It MUST
+be followed immediately by EOF. Readers MUST reject invalid lengths, failed frame authentication,
+missing or repeated terminal frames, trailing bytes, and zlib streams that fail to end exactly
+after consuming the authenticated compressed bytes and producing the declared output size.
+Decoded limits are 64 MiB for receiver analysis and 32 GiB for manual-export analysis. Browser
+preview may impose a smaller decoded limit. No record becomes publishable until the final frame
+and the full document checks succeed.
+
+### Single-message body (`PTCEXP01`)
+
+Use `context` directly as HPKE `info` and as document AES-256-GCM associated data. The body is
+the encrypted JCS document followed by one 16-byte tag at EOF. The body length exceeds 16 bytes.
 
 ### Authenticated document
 
@@ -672,18 +686,20 @@ active epoch. A later cleanup-finalization `RESOURCE_RESULT` commit records ever
 Recovery MUST NOT recreate a resource-audit timer or open an epoch; a participant must resume
 explicitly.
 
-The reader verifies, in order: framing and bounds; HPKE; content AEAD; JCS bytes; repeated outer
-identities; embedded configuration digest and Ed25519 signature; registry digest;
-platform/client requirements; complete commit range; every commit digest and predecessor;
-registry event contracts; observation range, digest, ordinal, generation, and coverage; mutation
-and projection continuity; deterministic automation causality and checkpoint digest; and generic
-condition epochs. It publishes no plaintext-derived record before every check succeeds.
+The reader checks framing and bounds, opens the HPKE key, and authenticates the complete content
+before processing the document. It can check commit digests, predecessors, and projection continuity
+while parsing the canonical JSON. Acceptance requires exact JCS bytes, repeated outer identities,
+the embedded configuration digest and Ed25519 signature, the registry digest, platform and client
+requirements, and a complete commit range. It also requires every commit, event, observation,
+mutation, checkpoint, automation, and condition epoch check defined above. The reader publishes
+no plaintext-derived record before every check succeeds.
 
 ## Automatic upload request
 
 The receiver exposes one endpoint chosen at deployment. The request is `POST`; redirects are
-forbidden. It has a fixed `Content-Length`, no `Transfer-Encoding`, and an immutable `PTCEXP01`
-body staged before HTTP starts. The exact request headers are:
+forbidden. It has a fixed `Content-Length`, no `Transfer-Encoding`, and an immutable encrypted
+body staged before HTTP starts. Receivers accept `PTCEXP02` and existing `PTCEXP01` uploads. The
+exact request headers are:
 
 | Header | Value |
 | --- | --- |
